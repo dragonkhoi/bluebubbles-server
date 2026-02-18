@@ -27,6 +27,8 @@ export class IMessageListener extends Loggable {
 
     lastCheck = 0;
 
+    private fallbackInterval: NodeJS.Timeout | undefined;
+
     constructor({ filePaths, repo, cache }: { filePaths: string[], repo: MessageRepository, cache: IMessageCache }) {
         super();
 
@@ -40,6 +42,10 @@ export class IMessageListener extends Loggable {
 
     stop() {
         this.stopped = true;
+        if (this.fallbackInterval) {
+            clearInterval(this.fallbackInterval);
+            this.fallbackInterval = undefined;
+        }
         this.removeAllListeners();
     }
 
@@ -79,15 +85,26 @@ export class IMessageListener extends Loggable {
         });
 
         this.watcher.start();
+
+        this.fallbackInterval = setInterval(() => {
+            if (this.stopped) return;
+            this.runPollCycle().catch(err => {
+                this.log.error(`Fallback poll error: ${err}`);
+            });
+        }, 10_000);
     }
 
     @DebounceSubsequentWithWait('IMessageListener.handleChangeEvent', 500)
-    async handleChangeEvent(event: FileChangeEvent) {
+    async handleChangeEvent(_event: FileChangeEvent) {
+        await this.runPollCycle();
+    }
+
+    private async runPollCycle(): Promise<void> {
         await this.processLock.acquire();
         try {
             const now = Date.now();
             let prevTime = this.lastCheck;
-    
+
             if (prevTime <= 0 || prevTime > now) {
                 this.log.debug(`Previous time is invalid (${prevTime}), setting to now...`);
                 prevTime = now;
@@ -95,20 +112,19 @@ export class IMessageListener extends Loggable {
                 this.log.debug(`Previous time is > 24 hours ago, setting to 24 hours ago...`);
                 prevTime = now - 86400000;
             }
-    
+
             let afterTime = prevTime - 30000;
-            if (afterTime > now) {
-                afterTime = now;
-            }
+            if (afterTime > now) afterTime = now;
+
             await this.poll(new Date(afterTime));
             this.lastCheck = now;
-    
+
             this.cache.trimCaches();
             if (this.processLock.nrWaiting() > 0) {
                 await waitMs(100);
             }
         } catch (error) {
-            this.log.error(`Error handling change event: ${error}`);
+            this.log.error(`Error in poll cycle: ${error}`);
         } finally {
             this.processLock.release();
         }
